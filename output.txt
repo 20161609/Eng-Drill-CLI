@@ -1,0 +1,1050 @@
+"""
+from Functions.shell import Shell
+
+quit_commands = {'q!', 'Q!', 'quit', 'QUIT'}
+
+def __main__():
+    shell = Shell()
+    while True:
+        try:
+            command = input(shell.prompt)
+            if command.strip() in quit_commands:
+                break
+            shell.fetch(command.strip())
+        except KeyboardInterrupt:
+            print()
+            continue
+        except Exception as e:
+            print("[ERROR]", e)
+
+if __name__ == '__main__':
+    __main__()
+
+""" main.py
+
+"""
+import os
+from dataclasses import dataclass
+
+def _maybe_load_dotenv():
+    # Optional: if python-dotenv is installed and .env exists, load it.
+    try:
+        from dotenv import load_dotenv  # type: ignore
+        load_dotenv()
+    except Exception:
+        pass
+
+@dataclass
+class Config:
+    text_root: str = "text"
+    src_lang: str = "ko"
+    tgt_lang: str = "en"
+    db_path: str = "engdrill.db"
+    charts_dir: str = "charts"
+    auto_open_charts: bool = False
+
+    @staticmethod
+    def from_env():
+        _maybe_load_dotenv()
+        return Config(
+            text_root=os.getenv("TEXT_ROOT", "text"),
+            src_lang=os.getenv("SRC_LANG", "ko"),
+            tgt_lang=os.getenv("TGT_LANG", "en"),
+            db_path=os.getenv("DB_PATH", "engdrill.db"),
+            charts_dir=os.getenv("CHARTS_DIR", "charts"),
+            auto_open_charts=os.getenv("AUTO_OPEN_CHARTS", "0").strip() in {"1", "true", "True", "YES", "yes"},
+        )
+
+""" Functions\config.py
+
+"""
+from pathlib import Path
+import random
+
+class Corpus:
+    def __init__(self, root):
+        self.root = Path(root)
+
+    def categories(self, lang):
+        p = self.root / lang
+        if not p.exists():
+            return []
+        return [f.stem for f in p.glob("*.txt")]
+
+    def load(self, src, tgt, category):
+        src_p = self.root / src / f"{category}.txt"
+        tgt_p = self.root / tgt / f"{category}.txt"
+        if not src_p.exists():
+            raise FileNotFoundError(f"Missing file: {src_p}")
+        if not tgt_p.exists():
+            raise FileNotFoundError(f"Missing file: {tgt_p}")
+        src_lines = src_p.read_text(encoding="utf-8").splitlines()
+        tgt_lines = tgt_p.read_text(encoding="utf-8").splitlines()
+        n = min(len(src_lines), len(tgt_lines))
+        return list(zip(src_lines[:n], tgt_lines[:n]))
+
+    def random_samples(self, src, tgt, category, n):
+        pairs = self.load(src, tgt, category)
+        if not pairs:
+            return []
+        k = min(n, len(pairs))
+        return random.sample(pairs, k=k)
+
+""" Functions\corpus.py
+
+"""
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from typing import List, Optional
+
+@dataclass
+class SessionRow:
+    id: int
+    started_at: str
+    ended_at: str
+    duration_sec: int
+    category: str
+    questions: int
+    avg_score: float
+
+@dataclass
+class AggRow:
+    bucket: str
+    avg_score: float
+    sessions: int
+    questions: int
+    duration_sec: int
+
+def _normalize_dt(s: str) -> str:
+    return s.replace("T", " ")
+
+class DB:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        con = sqlite3.connect(self.db_path)
+        con.row_factory = sqlite3.Row
+        return con
+
+    def _init_db(self) -> None:
+        with self._connect() as con:
+            con.execute("PRAGMA journal_mode=WAL;")
+            con.execute("PRAGMA foreign_keys=ON;")
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT NOT NULL,
+                    duration_sec INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    questions INTEGER NOT NULL,
+                    avg_score REAL NOT NULL
+                );
+                """
+            )
+            con.execute("CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at);")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_sessions_category ON sessions(category);")
+            con.commit()
+
+    def insert_session(
+        self,
+        started_at: str,
+        ended_at: str,
+        duration_sec: int,
+        category: str,
+        questions: int,
+        avg_score: float
+    ) -> int:
+        started_at = _normalize_dt(started_at)
+        ended_at = _normalize_dt(ended_at)
+        with self._connect() as con:
+            cur = con.execute(
+                """
+                INSERT INTO sessions (started_at, ended_at, duration_sec, category, questions, avg_score)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (started_at, ended_at, int(duration_sec), category, int(questions), float(avg_score)),
+            )
+            con.commit()
+            return int(cur.lastrowid)
+
+    def list_sessions(self, limit: int = 20) -> List[SessionRow]:
+        limit = max(1, min(int(limit), 500))
+        with self._connect() as con:
+            rows = con.execute(
+                """
+                SELECT id, started_at, ended_at, duration_sec, category, questions, avg_score
+                FROM sessions
+                ORDER BY datetime(started_at) DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                SessionRow(
+                    id=int(r["id"]),
+                    started_at=str(r["started_at"]),
+                    ended_at=str(r["ended_at"]),
+                    duration_sec=int(r["duration_sec"]),
+                    category=str(r["category"]),
+                    questions=int(r["questions"]),
+                    avg_score=float(r["avg_score"]),
+                )
+                for r in rows
+            ]
+
+    def count_sessions(self) -> int:
+        with self._connect() as con:
+            r = con.execute("SELECT COUNT(*) AS c FROM sessions").fetchone()
+            return int(r["c"]) if r else 0
+
+    def aggregate(self, mode: str, limit: int, offset: int = 0, category: Optional[str] = None) -> List[AggRow]:
+        mode = mode.lower().strip()
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
+
+        if mode == "daily":
+            bucket_expr = "date(started_at)"
+        elif mode == "monthly":
+            bucket_expr = "strftime('%Y-%m', started_at)"
+        elif mode in {"annual", "yearly", "year"}:
+            bucket_expr = "strftime('%Y', started_at)"
+        else:
+            raise ValueError("mode must be daily/monthly/annual")
+
+        where = ""
+        params: List[object] = []
+        if category:
+            where = "WHERE category = ?"
+            params.append(category)
+
+        sql = f"""
+        SELECT
+            {bucket_expr} AS bucket,
+            AVG(avg_score) AS avg_score,
+            COUNT(*) AS sessions,
+            SUM(questions) AS questions,
+            SUM(duration_sec) AS duration_sec
+        FROM sessions
+        {where}
+        GROUP BY bucket
+        ORDER BY bucket DESC
+        LIMIT ? OFFSET ?
+        """
+
+        params.extend([limit, offset])
+
+        with self._connect() as con:
+            rows = con.execute(sql, params).fetchall()
+
+        out: List[AggRow] = []
+        for r in rows:
+            b = str(r["bucket"])
+            if b in {"None", "NULL"}:
+                continue
+            out.append(
+                AggRow(
+                    bucket=b,
+                    avg_score=float(r["avg_score"] or 0.0),
+                    sessions=int(r["sessions"] or 0),
+                    questions=int(r["questions"] or 0),
+                    duration_sec=int(r["duration_sec"] or 0),
+                )
+            )
+        return out
+
+""" Functions\db.py
+
+"""
+from __future__ import annotations
+
+import os
+import platform
+import subprocess
+from pathlib import Path
+
+def _is_wsl() -> bool:
+    try:
+        if "WSL_DISTRO_NAME" in os.environ:
+            return True
+        rel = platform.release().lower()
+        return "microsoft" in rel or "wsl" in rel
+    except Exception:
+        return False
+
+def open_file(path: str | Path) -> bool:
+    """Try to open a file with the default OS viewer. Returns True if a command was attempted."""
+    p = str(path)
+    system = platform.system().lower()
+
+    try:
+        # Windows (native)
+        if system == "windows":
+            os.startfile(p)  # type: ignore[attr-defined]
+            return True
+
+        # WSL: use explorer.exe if possible
+        if _is_wsl():
+            # explorer.exe expects Windows-style path; use wslpath if available
+            try:
+                win_path = subprocess.check_output(["wslpath", "-w", p], text=True).strip()
+                subprocess.Popen(["explorer.exe", win_path])
+            except Exception:
+                # fallback
+                subprocess.Popen(["cmd.exe", "/c", "start", "", p])
+            return True
+
+        # macOS
+        if system == "darwin":
+            subprocess.Popen(["open", p])
+            return True
+
+        # Linux
+        subprocess.Popen(["xdg-open", p])
+        return True
+    except Exception:
+        return False
+
+""" Functions\opener.py
+
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Sequence
+import math
+
+@dataclass
+class PlotSummary:
+    window_avg: float
+    best_bucket: str
+    best_score: float
+    last_bucket: str
+    last_score: float
+
+def _rolling_mean(values: Sequence[float], window: int) -> List[float]:
+    if window <= 1:
+        return list(values)
+    out: List[float] = []
+    s = 0.0
+    q: List[float] = []
+    for v in values:
+        q.append(v)
+        s += v
+        if len(q) > window:
+            s -= q.pop(0)
+        out.append(s / len(q))
+    return out
+
+def _sparkline(values: Sequence[float]) -> str:
+    blocks = "▁▂▃▄▅▆▇█"
+    if not values:
+        return ""
+    vmin = min(values)
+    vmax = max(values)
+    if math.isclose(vmin, vmax):
+        return blocks[0] * len(values)
+    out = []
+    for v in values:
+        idx = int((v - vmin) / (vmax - vmin) * (len(blocks) - 1))
+        out.append(blocks[max(0, min(len(blocks) - 1, idx))])
+    return "".join(out)
+
+def sparkline_report(buckets: Sequence[str], avg_scores: Sequence[float]) -> str:
+    if not buckets:
+        return ""
+    s = _sparkline(avg_scores)
+    return f"{buckets[0]}  {s}  {buckets[-1]}"
+
+def save_graph_png(
+    buckets: Sequence[str],
+    avg_scores: Sequence[float],
+    sessions: Sequence[int],
+    title: str,
+    out_path: Path,
+    rolling_window: int = 1,
+    subtitle: str | None = None,
+) -> PlotSummary:
+    """
+    Nicer looking chart (matplotlib + style):
+      - Score line with markers
+      - Rolling average (dashed)
+      - Bars on secondary axis (sessions per bucket)
+      - Light goal bands + last-point badge + best-point badge
+    """
+    try:
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        raise RuntimeError("matplotlib is required for graphing. Install: pip install matplotlib") from e
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Style (use seaborn if available; fallback to default)
+    try:
+        plt.style.use("seaborn-v0_8-whitegrid")
+    except Exception:
+        try:
+            plt.style.use("ggplot")
+        except Exception:
+            pass
+
+    n = len(buckets)
+    x = list(range(n))
+    roll = _rolling_mean(avg_scores, rolling_window)
+
+    fig, ax1 = plt.subplots(figsize=(12.5, 6.5))
+
+    # goal zones (soft shading)
+    ax1.axhspan(0, 60, alpha=0.06)
+    ax1.axhspan(60, 75, alpha=0.06)
+    ax1.axhspan(75, 90, alpha=0.06)
+    ax1.axhspan(90, 100, alpha=0.06)
+
+    # main lines
+    ax1.plot(x, avg_scores, marker="o", linewidth=2.5, label="Avg score")
+    if rolling_window > 1:
+        ax1.plot(x, roll, linestyle="--", linewidth=2.0, label=f"Rolling ({rolling_window})")
+
+    ax1.set_title(title, fontsize=16, fontweight="bold", pad=14)
+    if subtitle:
+        ax1.text(0.5, 1.01, subtitle, transform=ax1.transAxes, ha="center", va="bottom", fontsize=10, alpha=0.9)
+
+    ax1.set_xlabel("Date", fontsize=11)
+    ax1.set_ylabel("Avg Score (0–100)", fontsize=11)
+    ax1.set_ylim(0, 100)
+
+    # nicer x ticks for long series
+    step = 1
+    if n > 40:
+        step = 4
+    elif n > 24:
+        step = 3
+    elif n > 16:
+        step = 2
+    xticks = x[::step]
+    ax1.set_xticks(xticks)
+    ax1.set_xticklabels([buckets[i] for i in xticks], rotation=45, ha="right")
+
+    # second axis (sessions bars)
+    ax2 = ax1.twinx()
+    ax2.bar(x, sessions, alpha=0.22, label="Sessions")
+    ax2.set_ylabel("Sessions", fontsize=11)
+
+    # legend (combined)
+    handles1, labels1 = ax1.get_legend_handles_labels()
+    handles2, labels2 = ax2.get_legend_handles_labels()
+    if handles1 or handles2:
+        ax1.legend(handles1 + handles2, labels1 + labels2, loc="upper left", frameon=True)
+
+    # best + last annotations
+    best_score = max(avg_scores) if avg_scores else 0.0
+    best_idx = avg_scores.index(best_score) if avg_scores else 0
+    best_bucket = buckets[best_idx] if buckets else ""
+
+    last_idx = n - 1 if n else 0
+    last_bucket = buckets[last_idx] if buckets else ""
+    last_score = avg_scores[last_idx] if avg_scores else 0.0
+
+    ax1.scatter([best_idx], [best_score], s=110, zorder=5)
+    ax1.annotate(
+        f"BEST\n{best_score:.1f}",
+        xy=(best_idx, best_score),
+        xytext=(best_idx, min(100, best_score + 14)),
+        ha="center",
+        arrowprops=dict(arrowstyle="->"),
+        bbox=dict(boxstyle="round,pad=0.35", alpha=0.85),
+    )
+
+    ax1.scatter([last_idx], [last_score], s=110, zorder=5)
+    ax1.annotate(
+        f"NOW\n{last_score:.1f}",
+        xy=(last_idx, last_score),
+        xytext=(last_idx, min(100, last_score + 14)),
+        ha="center",
+        arrowprops=dict(arrowstyle="->"),
+        bbox=dict(boxstyle="round,pad=0.35", alpha=0.85),
+    )
+
+    window_avg = float(sum(avg_scores) / max(1, len(avg_scores)))
+    # subtle footer text
+    footer = f"Window avg: {window_avg:.1f}  |  Buckets: {n}  |  Total sessions: {int(sum(sessions))}"
+    fig.text(0.5, 0.01, footer, ha="center", va="bottom", fontsize=10, alpha=0.9)
+
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    fig.savefig(out_path, dpi=170)
+    plt.close(fig)
+
+    return PlotSummary(
+        window_avg=window_avg,
+        best_bucket=best_bucket,
+        best_score=float(best_score),
+        last_bucket=last_bucket,
+        last_score=float(last_score),
+    )
+
+""" Functions\plotter.py
+
+"""
+from sacrebleu.metrics import CHRF
+import re
+
+def normalize(s: str) -> str:
+    s = s.lower()
+    s = re.sub(r"[^\w\s]", "", s)   # punctuation 제거
+    s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
+def soften(score: float) -> float:
+    if score >= 90:
+        return score
+    if score >= 70:
+        return score + 5
+    if score >= 50:
+        return score + 10
+    return score + 15
+
+class Scorer:
+    def __init__(self):
+        self.chrf = CHRF(
+            char_order=4,
+            word_order=1,
+            beta=2,
+            lowercase=True
+        )
+
+    def score(self, ref, hyp):
+        ref_n = normalize(ref)
+        hyp_n = normalize(hyp)
+
+        raw = self.chrf.sentence_score(hyp_n, [ref_n]).score
+        score = soften(raw)
+
+        return float(min(100.0, score))
+
+""" Functions\scorer.py
+
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from datetime import datetime
+import time
+
+from Functions.config import Config
+from Functions.corpus import Corpus
+from Functions.scorer import Scorer
+from Functions.db import DB
+from Functions.plotter import save_graph_png, sparkline_report
+from Functions.opener import open_file
+
+try:
+    from rich.console import Console
+    from rich.table import Table
+    _RICH = True
+    _console = Console()
+except Exception:
+    _RICH = False
+    _console = None
+
+
+class Shell:
+    def __init__(self):
+        self.cfg = Config.from_env()
+        self.corpus = Corpus(self.cfg.text_root)
+        self.scorer = Scorer()
+        self.db = DB(self.cfg.db_path)
+
+        self.category = None
+
+        # quiz state
+        self.queue = []
+        self.cur_src = None
+        self.cur_ref = None
+        self.awaiting_answer = False
+        self.awaiting_quiz_n = False
+
+        # stats
+        self.total_questions = 0
+        self.current_index = 0
+        self.scores = []
+
+        # timing / logging
+        self._quiz_started_at_iso = None
+        self._quiz_started_mono = None
+
+        # graph paging state
+        self._graph_state = {
+            "daily": {"limit": 30, "offset": 0},
+            "monthly": {"limit": 12, "offset": 0},
+            "annual": {"limit": 5, "offset": 0},
+        }
+
+        # prompt
+        self.default_prompt = ">>> "
+        self.prompt = self.default_prompt
+
+        self._startup_banner()
+
+    # ================= UI =================
+    def _startup_banner(self):
+        root = Path(self.cfg.text_root)
+        ok_root = "✅" if root.exists() else "❌"
+        ok_src = "✅" if (root / self.cfg.src_lang).exists() else "❌"
+        ok_tgt = "✅" if (root / self.cfg.tgt_lang).exists() else "❌"
+
+        db_path = Path(self.cfg.db_path)
+        ok_db_dir = "✅" if (db_path.parent.exists() or str(db_path.parent) in {".", ""}) else "❌"
+
+        print("\n" + "═" * 82)
+        print("🧩 EngDrill Random CLI | chrF | SQLite Logs | Pretty Graphs (PNG)")
+        print("═" * 82)
+        print(f"📁 TEXT_ROOT : {self.cfg.text_root}   {ok_root}")
+        print(f"🌐 SRC_LANG  : {self.cfg.src_lang}   {ok_src}")
+        print(f"🎯 TGT_LANG  : {self.cfg.tgt_lang}   {ok_tgt}")
+        print(f"🗄️  DB_PATH   : {self.cfg.db_path}   {ok_db_dir}   (sessions: {self.db.count_sessions()})")
+        print(f"📈 CHARTS    : {self.cfg.charts_dir}   (AUTO_OPEN_CHARTS={int(self.cfg.auto_open_charts)})")
+        print("💡 Type 'help' for commands   |   Exit: q!")
+        print("═" * 82 + "\n")
+
+    # ================= CORE =================
+    def fetch(self, cmd: str):
+        cmd = cmd.strip()
+        if not cmd:
+            return
+
+        # waiting for quiz number
+        if self.awaiting_quiz_n:
+            if cmd.isdigit():
+                self.awaiting_quiz_n = False
+                self._start_quiz(int(cmd))
+            else:
+                print("❗ Please enter a number (e.g. 10)\n")
+            return
+
+        # waiting for translation answer
+        if self.awaiting_answer:
+            low = cmd.lower().strip()
+            # NEW: quiz interrupt / finish
+            if low in {"stop", "exit", "quit"}:
+                self._abort_quiz()
+                return
+            if low == "finish":
+                self._finish_quiz()
+                return
+
+            self._answer(cmd)
+            return
+
+        # commands
+        if cmd in {"help", "h", "?"}:
+            self._help()
+            return
+
+        if cmd in {"ls", "cats"}:
+            self._list_categories()
+            return
+
+        if cmd.startswith("use "):
+            self._use_category(cmd.split(maxsplit=1)[1])
+            return
+
+        if cmd in {"quiz", "q"}:
+            print("🎲 How many questions? Enter a number (e.g. 10)\n")
+            self.awaiting_quiz_n = True
+            return
+
+        if cmd.startswith("quiz ") or cmd.startswith("q "):
+            parts = cmd.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                self._start_quiz(int(parts[1]))
+            else:
+                print("❗ Usage: quiz <number>\n")
+            return
+
+        if cmd in {"history", "hist", "log", "records"}:
+            self._history(20)
+            return
+
+        if cmd.startswith("history ") or cmd.startswith("hist ") or cmd.startswith("log "):
+            parts = cmd.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                self._history(int(parts[1]))
+            else:
+                print("❗ Usage: history <number>   (e.g. history 50)\n")
+            return
+
+        if cmd in {"db"}:
+            print(f"🗄️  DB_PATH: {self.cfg.db_path}\n")
+            return
+
+        if cmd.startswith("graph"):
+            self._graph(cmd)
+            return
+
+        print("❓ Unknown command. Type 'help'.\n")
+
+    # ================= COMMANDS =================
+    def _help(self):
+        print(
+            "\n📖 Commands\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "📂 ls / cats                      : list available categories\n"
+            "🎯 use <name|num>                 : select category\n"
+            "🎲 quiz <n>                       : start random quiz\n"
+            "🗂️  history <n>                    : show last n session logs (default 20)\n"
+            "📈 graph <daily|monthly|annual> [N] [prev|next] [cat] [open]\n"
+            "   - daily default: 30 buckets | monthly: 12 | annual: 5\n"
+            "   - prev/next pages through older/newer buckets\n"
+            "   - 'cat' filters to current selected category\n"
+            "   - 'open' opens the PNG right away\n"
+            "   - AUTO_OPEN_CHARTS=1 can make ALL graphs auto-open\n"
+            "🗄️  db                             : show DB path\n"
+            "🚪 q!                             : quit program\n"
+            "\n🧨 During a quiz (while typing answers)\n"
+            "   - stop / exit / quit            : abort quiz (NOT saved)\n"
+            "   - finish                        : finish now and SAVE progress\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+        )
+
+    def _list_categories(self):
+        src = set(self.corpus.categories(self.cfg.src_lang))
+        tgt = set(self.corpus.categories(self.cfg.tgt_lang))
+        cats = sorted(src & tgt)
+
+        print("\n📚 Available Categories")
+        print("─" * 82)
+
+        if not cats:
+            print("❌ No categories found.")
+            print("─" * 82 + "\n")
+            return
+
+        for i, c in enumerate(cats, start=1):
+            print(f"  {i:>2}. 📄 {c}")
+
+        print("─" * 82)
+        print("👉 Select with: use <category> or use <number>\n")
+
+    def _use_category(self, arg: str):
+        src = set(self.corpus.categories(self.cfg.src_lang))
+        tgt = set(self.corpus.categories(self.cfg.tgt_lang))
+        cats = sorted(src & tgt)
+
+        if not cats:
+            print("❌ No categories available. Run ls first.\n")
+            return
+
+        if arg.isdigit():
+            idx = max(0, min(int(arg) - 1, len(cats) - 1))
+            self.category = cats[idx]
+        else:
+            self.category = arg
+
+        if self.category not in cats:
+            print("❌ Invalid category. Run ls to check.\n")
+            return
+
+        self.prompt = f"[{self.category}] {self.default_prompt}"
+        print(f"\n📂 Category selected: {self.category}")
+        print('(Start with "quiz Number")\n')
+
+    def _history(self, n: int):
+        rows = self.db.list_sessions(limit=n)
+        total = self.db.count_sessions()
+
+        if not rows:
+            print("\n🗂️  Session History\n" + "─" * 82)
+            print("❌ No history yet. Finish at least one quiz session.\n")
+            return
+
+        def fmt_time(sec: int) -> str:
+            m = sec // 60
+            s = sec % 60
+            return f"{m:02d}:{s:02d}"
+
+        if _RICH and _console is not None:
+            table = Table(title="Session History", show_lines=False)
+            table.add_column("ID", justify="right")
+            table.add_column("DATE", justify="left")
+            table.add_column("CAT", justify="left")
+            table.add_column("Q", justify="right")
+            table.add_column("AVG", justify="right")
+            table.add_column("TIME", justify="right")
+
+            for r in rows:
+                dt = (r.started_at or "")[:19].replace("T", " ")
+                table.add_row(
+                    str(r.id),
+                    dt,
+                    (r.category or "")[:16],
+                    str(r.questions),
+                    f"{r.avg_score:.2f}",
+                    fmt_time(r.duration_sec),
+                )
+            _console.print(table)
+            _console.print(f"Total sessions: {total} | Showing: {len(rows)}\n")
+        else:
+            print("\n🗂️  Session History")
+            print("─" * 82)
+            print(f"{'ID':>4}  {'DATE':<19}  {'CAT':<16}  {'Q':>3}  {'AVG':>6}  {'TIME':>7}")
+            print("-" * 82)
+            for r in rows:
+                dt = (r.started_at or "")[:19].replace("T", " ")
+                cat = (r.category or "")[:16]
+                print(f"{r.id:>4}  {dt:<19}  {cat:<16}  {r.questions:>3}  {r.avg_score:>6.2f}  {fmt_time(r.duration_sec):>7}")
+            print("─" * 82)
+            print(f"Total sessions: {total}  |  Showing: {len(rows)}\n")
+
+    def _graph(self, cmd: str):
+        parts = cmd.split()
+        if len(parts) < 2:
+            print("❗ Usage: graph daily|monthly|annual [N] [prev|next] [cat] [open]\n")
+            return
+
+        mode = parts[1].lower()
+        if mode in {"year", "yearly"}:
+            mode = "annual"
+        if mode not in {"daily", "monthly", "annual"}:
+            print("❗ graph mode must be one of: daily, monthly, annual\n")
+            return
+
+        st = self._graph_state[mode]
+        limit = st["limit"]
+        offset = st["offset"]
+
+        tokens = [t.lower() for t in parts[2:]]
+        filter_cat = None
+        want_open = self.cfg.auto_open_charts or ("open" in tokens)
+
+        if "cat" in tokens:
+            if not self.category:
+                print("❗ 'cat' filter requires a selected category first (use <name|num>)\n")
+                return
+            filter_cat = self.category
+
+        for t in tokens:
+            if t.isdigit():
+                limit = max(1, min(int(t), 500))
+                offset = 0
+                break
+
+        if "prev" in tokens:
+            offset += limit
+        if "next" in tokens:
+            offset = max(0, offset - limit)
+
+        st["limit"] = limit
+        st["offset"] = offset
+
+        try:
+            rows = self.db.aggregate(mode=mode, limit=limit, offset=offset, category=filter_cat)
+        except Exception as e:
+            print(f"⚠️  Graph error: {e}\n")
+            return
+
+        if not rows:
+            print("❌ No data to graph yet. Do some quizzes first.\n")
+            return
+
+        rows = list(reversed(rows))
+        buckets = [r.bucket for r in rows]
+        avgs = [r.avg_score for r in rows]
+        sess = [r.sessions for r in rows]
+
+        roll = 7 if mode == "daily" else (3 if mode == "monthly" else 2)
+
+        now_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+        cat_tag = f"_{filter_cat}" if filter_cat else ""
+        out = Path(self.cfg.charts_dir) / f"graph_{mode}{cat_tag}_{now_tag}.png"
+
+        title = f"EngDrill Progress ({mode.upper()})"
+        subtitle = None
+        if filter_cat:
+            subtitle = f"category: {filter_cat}"
+
+        try:
+            summary = save_graph_png(
+                buckets=buckets,
+                avg_scores=avgs,
+                sessions=sess,
+                title=title,
+                out_path=out,
+                rolling_window=roll,
+                subtitle=subtitle,
+            )
+        except Exception as e:
+            print(f"⚠️  {e}\n")
+            return
+
+        total_sessions = int(sum(sess))
+        window_avg = float(sum(avgs) / len(avgs))
+
+        print("\n📈 Graph generated!")
+        print("─" * 82)
+        print(f"✅ Saved: {out}")
+        print(f"📊 Window avg: {window_avg:.2f} | BEST: {summary.best_bucket} ({summary.best_score:.2f}) | NOW: {summary.last_bucket} ({summary.last_score:.2f}) | Sessions: {total_sessions}")
+        print(f"✨ Sparkline: {sparkline_report(buckets, avgs)}")
+        print("─" * 82)
+
+        if want_open:
+            opened = open_file(out)
+            if opened:
+                print("🖼️  Opened in your default image viewer.\n")
+            else:
+                print("⚠️  Couldn't auto-open (viewer not available). Path printed above.\n")
+        else:
+            print("Tip: add 'open' → graph daily open  |  or set AUTO_OPEN_CHARTS=1\n")
+
+    # ================= QUIZ =================
+    def _start_quiz(self, n: int):
+        if not self.category:
+            print("❗ Select a category first using: use <category>\n")
+            return
+
+        self.queue = self.corpus.random_samples(
+            self.cfg.src_lang, self.cfg.tgt_lang, self.category, n
+        )
+
+        if not self.queue:
+            print("❌ No sentence pairs found.\n")
+            return
+
+        self.total_questions = len(self.queue)
+        self.current_index = 0
+        self.scores = []
+
+        self._quiz_started_at_iso = datetime.now().isoformat(timespec="seconds")
+        self._quiz_started_mono = time.monotonic()
+
+        self.prompt = ""
+
+        print("═" * 82)
+        print(f"🎲 Random Quiz Started! - {self.category}")
+        print("(Type 'stop' to abort (no save) | 'finish' to save now)")
+
+        self._next_question()
+
+    def _next_question(self):
+        if not self.queue:
+            self._print_summary()
+            return
+
+        self.cur_src, self.cur_ref = self.queue.pop(0)
+        self.current_index += 1
+        self.awaiting_answer = True
+
+        print(f"\n[{self.category} - {self.current_index}/{self.total_questions}]")
+        print(f"🌐 Source ({self.cfg.src_lang.upper()}): {self.cur_src}")
+        print(f"✏️ Target ({self.cfg.tgt_lang.upper()}): ", end="")
+
+    def _answer(self, hyp: str):
+        score = self.scorer.score(self.cur_ref, hyp)
+        emoji = self._score_emoji(score)
+        self.scores.append(score)
+
+        print(f"\n- Score: {score:.2f} / 100 {emoji}")
+        print(f'- Reference: "{self.cur_ref}"')
+
+        self.awaiting_answer = False
+        self._next_question()
+
+    # NEW: abort / finish handlers
+    def _abort_quiz(self):
+        print("\n⛔ Quiz aborted. Progress NOT saved.\n")
+
+        self.queue = []
+        self.cur_src = None
+        self.cur_ref = None
+        self.awaiting_answer = False
+        self.awaiting_quiz_n = False
+
+        self.total_questions = 0
+        self.current_index = 0
+        self.scores = []
+
+        self._quiz_started_at_iso = None
+        self._quiz_started_mono = None
+
+        if self.category:
+            self.prompt = f"[{self.category}] {self.default_prompt}"
+        else:
+            self.prompt = self.default_prompt
+
+    def _finish_quiz(self):
+        # finish immediately and save whatever is already answered
+        self.awaiting_answer = False
+        self.queue = []  # drop remaining questions
+        self._print_summary()
+
+    # ================= SUMMARY =================
+    def _print_summary(self):
+        if not self.scores:
+            print("\n❌ No answers recorded.")
+            # restore prompt/timers even if nothing to save
+            if self.category:
+                self.prompt = f"[{self.category}] {self.default_prompt}"
+            else:
+                self.prompt = self.default_prompt
+            self._quiz_started_at_iso = None
+            self._quiz_started_mono = None
+            return
+
+        avg = sum(self.scores) / len(self.scores)
+        emoji = self._score_emoji(avg)
+
+        ended_at_iso = datetime.now().isoformat(timespec="seconds")
+        duration_sec = 0
+        if self._quiz_started_mono is not None:
+            duration_sec = int(time.monotonic() - self._quiz_started_mono)
+
+        print()
+        print("─" * 82)
+        print("[📊 Session Summary]")
+        print()
+        print(f"- Category  : {self.category}")
+        print(f"- Questions : {len(self.scores)}")
+        print(f"- Average   : {avg:.2f} / 100 {emoji}")
+        print(f"- Time      : {duration_sec // 60:02d}:{duration_sec % 60:02d}")
+        print("═" * 82 + "\n")
+
+        try:
+            self.db.insert_session(
+                started_at=self._quiz_started_at_iso or ended_at_iso,
+                ended_at=ended_at_iso,
+                duration_sec=duration_sec,
+                category=str(self.category),
+                questions=len(self.scores),
+                avg_score=float(avg),
+            )
+            print("✅ Saved to DB. (use: history)\n")
+        except Exception as e:
+            print(f"⚠️  Failed to save session: {e}\n")
+
+        if self.category:
+            self.prompt = f"[{self.category}] {self.default_prompt}"
+        else:
+            self.prompt = self.default_prompt
+
+        self._quiz_started_at_iso = None
+        self._quiz_started_mono = None
+
+    # ================= UTIL =================
+    def _score_emoji(self, score: float) -> str:
+        if score >= 90: return "🤩"
+        if score >= 75: return "😄"
+        if score >= 60: return "🙂"
+        if score >= 40: return "😐"
+        if score >= 20: return "😕"
+        return "😵"
+
+""" Functions\shell.py
+
+"""
+
+""" Functions\__init__.py

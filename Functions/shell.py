@@ -1,3 +1,4 @@
+# Functions\shell.py
 from __future__ import annotations
 
 from pathlib import Path
@@ -135,17 +136,42 @@ class Shell:
                 print("❗ Usage: quiz <number>\n")
             return
 
+        # ================= history (NEW: grouped default daily) =================
         if cmd in {"history", "hist", "log", "records"}:
-            self._history(20)
+            self._history_agg("daily")
             return
 
-        if cmd.startswith("history ") or cmd.startswith("hist ") or cmd.startswith("log "):
+        if cmd.startswith(("history ", "hist ", "log ", "records ")):
             parts = cmd.split()
-            if len(parts) == 2 and parts[1].isdigit():
-                self._history(int(parts[1]))
+            if len(parts) < 2:
+                self._history_agg("daily")
+                return
+
+            arg = parts[1].lower().strip()
+
+            # keep old behavior: history 50 => raw session list
+            if arg.isdigit():
+                self._history_sessions(int(arg))
+                return
+
+            # grouped modes
+            if arg in {"daily", "d"}:
+                mode = "daily"
+            elif arg in {"monthly", "m"}:
+                mode = "monthly"
+            elif arg in {"annual", "yearly", "year", "y"}:
+                mode = "annual"
             else:
-                print("❗ Usage: history <number>   (e.g. history 50)\n")
+                print("❗ Usage: history [daily|monthly|annual] [N]   OR   history <number>\n")
+                return
+
+            n = None
+            if len(parts) >= 3 and parts[2].isdigit():
+                n = int(parts[2])
+
+            self._history_agg(mode, n)
             return
+        # =====================================================================
 
         if cmd in {"db"}:
             print(f"🗄️  DB_PATH: {self.cfg.db_path}\n")
@@ -165,7 +191,10 @@ class Shell:
             "📂 ls / cats                      : list available categories\n"
             "🎯 use <name|num>                 : select category\n"
             "🎲 quiz <n>                       : start random quiz\n"
-            "🗂️  history <n>                    : show last n session logs (default 20)\n"
+            "🗂️  history                       : grouped daily history (default)\n"
+            "🗂️  history daily|monthly|annual [N]\n"
+            "                                 : grouped history by bucket (optional N buckets)\n"
+            "🗂️  history <n>                   : raw session list (last n sessions)\n"
             "📈 graph <daily|monthly|annual> [N] [prev|next] [cat] [open]\n"
             "   - daily default: 30 buckets | monthly: 12 | annual: 5\n"
             "   - prev/next pages through older/newer buckets\n"
@@ -222,7 +251,8 @@ class Shell:
         print(f"\n📂 Category selected: {self.category}")
         print('(Start with "quiz Number")\n')
 
-    def _history(self, n: int):
+    # ------- history: raw sessions (old behavior) -------
+    def _history_sessions(self, n: int):
         rows = self.db.list_sessions(limit=n)
         total = self.db.count_sessions()
 
@@ -237,7 +267,7 @@ class Shell:
             return f"{m:02d}:{s:02d}"
 
         if _RICH and _console is not None:
-            table = Table(title="Session History", show_lines=False)
+            table = Table(title="Session History (Raw)", show_lines=False)
             table.add_column("ID", justify="right")
             table.add_column("DATE", justify="left")
             table.add_column("CAT", justify="left")
@@ -258,7 +288,7 @@ class Shell:
             _console.print(table)
             _console.print(f"Total sessions: {total} | Showing: {len(rows)}\n")
         else:
-            print("\n🗂️  Session History")
+            print("\n🗂️  Session History (Raw)")
             print("─" * 82)
             print(f"{'ID':>4}  {'DATE':<19}  {'CAT':<16}  {'Q':>3}  {'AVG':>6}  {'TIME':>7}")
             print("-" * 82)
@@ -268,6 +298,75 @@ class Shell:
                 print(f"{r.id:>4}  {dt:<19}  {cat:<16}  {r.questions:>3}  {r.avg_score:>6.2f}  {fmt_time(r.duration_sec):>7}")
             print("─" * 82)
             print(f"Total sessions: {total}  |  Showing: {len(rows)}\n")
+
+    # (optional safety alias if you had older calls somewhere)
+    def _history(self, n: int):
+        self._history_sessions(n)
+
+    # ------- history: grouped (daily/monthly/annual) -------
+    def _history_agg(self, mode: str, n: int | None = None):
+        mode = mode.lower().strip()
+
+        if n is None:
+            n = 30 if mode == "daily" else (12 if mode == "monthly" else 10)
+        n = max(1, min(int(n), 500))
+
+        try:
+            rows = self.db.aggregate(mode=mode, limit=n, offset=0, category=None)
+        except Exception as e:
+            print(f"⚠️  History error: {e}\n")
+            return
+
+        if not rows:
+            print("\n🗂️  History (Grouped)\n" + "─" * 82)
+            print("❌ No history yet. Finish at least one quiz session.\n")
+            return
+
+        rows = list(reversed(rows))  # old -> new
+
+        def fmt_time(sec: int) -> str:
+            m = sec // 60
+            s = sec % 60
+            h = m // 60
+            m2 = m % 60
+            if h > 0:
+                return f"{h:d}:{m2:02d}:{s:02d}"
+            return f"{m2:02d}:{s:02d}"
+
+        title = f"History (Grouped: {mode.upper()})"
+
+        if _RICH and _console is not None:
+            table = Table(title=title, show_lines=False)
+            table.add_column("BUCKET", justify="left")
+            table.add_column("AVG", justify="right")
+            table.add_column("SESS", justify="right")
+            table.add_column("Q", justify="right")
+            table.add_column("TIME", justify="right")
+
+            for r in rows:
+                table.add_row(
+                    str(r.bucket),
+                    f"{r.avg_score:.2f}",
+                    str(r.sessions),
+                    str(r.questions),
+                    fmt_time(r.duration_sec),
+                )
+            _console.print(table)
+            _console.print()
+        else:
+            print("\n🗂️  " + title)
+            print("─" * 82)
+            print(f"{'BUCKET':<12}  {'AVG':>6}  {'SESS':>5}  {'Q':>6}  {'TIME':>10}")
+            print("-" * 82)
+            for r in rows:
+                print(
+                    f"{str(r.bucket):<12}  "
+                    f"{r.avg_score:>6.2f}  "
+                    f"{r.sessions:>5}  "
+                    f"{r.questions:>6}  "
+                    f"{fmt_time(r.duration_sec):>10}"
+                )
+            print("─" * 82 + "\n")
 
     def _graph(self, cmd: str):
         parts = cmd.split()
@@ -504,9 +603,14 @@ class Shell:
 
     # ================= UTIL =================
     def _score_emoji(self, score: float) -> str:
-        if score >= 90: return "🤩"
-        if score >= 75: return "😄"
-        if score >= 60: return "🙂"
-        if score >= 40: return "😐"
-        if score >= 20: return "😕"
+        if score >= 90:
+            return "🤩"
+        if score >= 75:
+            return "😄"
+        if score >= 60:
+            return "🙂"
+        if score >= 40:
+            return "😐"
+        if score >= 20:
+            return "😕"
         return "😵"
